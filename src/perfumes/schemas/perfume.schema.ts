@@ -143,7 +143,7 @@ PerfumeSchema.index({ isFeatured: 1, isActive: 1 });
 PerfumeSchema.index({ ratingAverage: -1, ratingCount: -1 });
 PerfumeSchema.index({ 'variants.barcode': 1 });
 PerfumeSchema.index({ collection: 1, isActive: 1 });
-PerfumeSchema.index({ productType: 1, isActive: 1 });
+PerfumeSchema.index({ productType: 1, isActive: 1 });   
 PerfumeSchema.index({ concentration: 1, isActive: 1 });
 
 /* ---------- Virtuals ---------- */
