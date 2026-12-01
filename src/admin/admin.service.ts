@@ -3,6 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, PipelineStage, Types } from 'mongoose';
 import { User } from '../users/schemas/user.schema';
@@ -25,12 +26,38 @@ const USER_SORTS: Record<UserSort, Record<string, 1 | -1>> = {
 
 @Injectable()
 export class AdminService {
+  /**
+   * Emails of accounts that must never show up in Admin → Users.
+   * Read once from HIDDEN_USER_EMAILS (comma-separated) and lowercased,
+   * so "Owner@Mail.com" and "owner@mail.com" are treated the same.
+   */
+  private readonly hiddenEmails: string[];
+
   constructor(
     @InjectModel(User.name) private readonly userModel: Model<User>,
     @InjectModel(Order.name) private readonly orderModel: Model<Order>,
     @InjectModel(Perfume.name) private readonly perfumeModel: Model<Perfume>,
     private readonly ordersService: OrdersService,
-  ) {}
+    config: ConfigService,
+  ) {
+    this.hiddenEmails = (config.get<string>('HIDDEN_USER_EMAILS') ?? '')
+      .split(',')
+      .map((email) => email.trim().toLowerCase())
+      .filter(Boolean); // drop empty entries, e.g. from a trailing comma
+  }
+
+  /**
+   * Extra Mongo condition that leaves hidden accounts out of a query.
+   * Returns {} when nothing is hidden, so queries behave exactly as before.
+   */
+  private notHidden(): Record<string, any> {
+    return this.hiddenEmails.length ? { email: { $nin: this.hiddenEmails } } : {};
+  }
+
+  /** True when this email belongs to a hidden account */
+  private isHidden(email?: string | null): boolean {
+    return !!email && this.hiddenEmails.includes(email.toLowerCase());
+  }
 
   /* =====================================================================
    *  DASHBOARD — everything the admin home page needs in one call
@@ -53,9 +80,10 @@ export class AdminService {
       awaitingReview,
     ] = await Promise.all([
       this.ordersService.getAdminStats(),
-      this.userModel.countDocuments({ role: Role.CUSTOMER }),
-      this.userModel.countDocuments({ isActive: false }),
-      this.userModel.countDocuments({ role: Role.CUSTOMER, createdAt: { $gte: startOfMonth } }),
+      // User counts skip hidden accounts so the numbers don't give them away
+      this.userModel.countDocuments({ role: Role.CUSTOMER, ...this.notHidden() }),
+      this.userModel.countDocuments({ isActive: false, ...this.notHidden() }),
+      this.userModel.countDocuments({ role: Role.CUSTOMER, createdAt: { $gte: startOfMonth }, ...this.notHidden() }),
       this.perfumeModel.countDocuments(),
       this.perfumeModel.countDocuments({ isActive: true }),
       this.perfumeModel.countDocuments({
@@ -122,7 +150,10 @@ export class AdminService {
    * ===================================================================*/
   async findUsers(query: AdminUsersQueryDto) {
     const { page, limit, search, isActive, role, sort } = query;
-    const match: Record<string, any> = {};
+
+    // Start from "not hidden" — the hidden accounts never enter the list,
+    // the search results, the totals or the page count
+    const match: Record<string, any> = { ...this.notHidden() };
 
     if (search?.trim()) {
       const regex = new RegExp(escapeRegex(search.trim()), 'i');
@@ -173,6 +204,7 @@ export class AdminService {
   }
 
   async getUserDetail(id: string) {
+    // findUserOrFail answers "User not found" for hidden accounts
     const user = await this.findUserOrFail(id);
 
     const [stats] = await this.orderModel
@@ -247,6 +279,7 @@ export class AdminService {
   async blockUser(adminId: string, id: string, reason?: string) {
     if (adminId === id) throw new BadRequestException('You cannot block your own account');
 
+    // Hidden accounts come back as "User not found", so they can't be blocked
     const user = await this.findUserOrFail(id);
     if (user.role === Role.ADMIN) {
       throw new BadRequestException('Admins cannot be blocked. Change their role to customer first.');
@@ -278,6 +311,7 @@ export class AdminService {
   async updateRole(adminId: string, id: string, role: Role) {
     if (adminId === id) throw new BadRequestException('You cannot change your own role');
 
+    // Hidden accounts come back as "User not found", so no one can demote them
     const user = await this.findUserOrFail(id);
     if (user.role === role) throw new BadRequestException(`User is already ${role}`);
     if (role === Role.ADMIN && !user.isActive) {
@@ -368,10 +402,16 @@ export class AdminService {
   /* =====================================================================
    *  HELPERS
    * ===================================================================*/
+
+  /**
+   * Loads a user for the admin Users pages.
+   * Hidden accounts get the same "User not found" as a wrong id,
+   * so opening /admin/users/<id> directly reveals nothing.
+   */
   private async findUserOrFail(id: string) {
     if (!isObjectId(id)) throw new NotFoundException('User not found');
     const user = await this.userModel.findById(id).exec();
-    if (!user) throw new NotFoundException('User not found');
+    if (!user || this.isHidden(user.email)) throw new NotFoundException('User not found');
     return user;
   }
 
